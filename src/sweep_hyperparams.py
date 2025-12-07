@@ -1,37 +1,39 @@
 import os
 import argparse
 import itertools
-import pandas as pd
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 
 from stable_baselines3 import PPO, SAC, TD3
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
+
 from src.env_portfolio import PortfolioEnv
 
 
-# ============================
-# Helper: Data split
-# ============================
+# -----------------------------------------------------
+# Data split helper
+# -----------------------------------------------------
 def split_data(df, train_start, train_end, test_end):
+    df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
     train_df = df[(df["date"] >= train_start) & (df["date"] <= train_end)].copy()
-    test_df  = df[(df["date"] > train_end) & (df["date"] <= test_end)].copy()
+    test_df = df[(df["date"] > train_end) & (df["date"] <= test_end)].copy()
     return train_df, test_df
 
 
-# ============================
-# Helper: PPO linear LR & clip schedules
-# ============================
+# -----------------------------------------------------
+# PPO LR schedule helper
+# -----------------------------------------------------
 def linear_schedule(initial_value):
     def func(progress):
         return progress * initial_value
     return func
 
 
-# ============================
-# Evaluation
-# ============================
+# -----------------------------------------------------
+# Evaluation (same style as run_rl_experiment)
+# -----------------------------------------------------
 def evaluate(model, env, initial_value=100000):
     obs = env.reset()
     done = False
@@ -40,36 +42,54 @@ def evaluate(model, env, initial_value=100000):
 
     while not done:
         action, _ = model.predict(obs, deterministic=True)
-        obs, reward, done, info = env.step(action)
+        obs, reward, dones, infos = env.step(action)
 
         r = float(reward[0])
         rewards.append(r)
 
-        raw_ret = info.get("raw_reward", r / 100.0)
+        info_dict = infos[0] if isinstance(infos, list) else infos
+        raw_ret = info_dict.get("raw_reward", r / 100.0)
+
         nav.append(nav[-1] * (1 + raw_ret))
+        done = bool(dones[0])
 
     return np.array(nav), np.array(rewards)
 
 
-# ============================
+# -----------------------------------------------------
 # Metrics
-# ============================
-def compute_metrics(nav):
-    ret = nav[1:] / nav[:-1] - 1
-    sharpe = np.mean(ret) / np.std(ret) * np.sqrt(252) if np.std(ret) > 0 else 0
-    mdd = (nav / np.maximum.accumulate(nav) - 1).min()
-    cum = nav[-1] / nav[0] - 1
-    return {"cumulative": cum, "sharpe": sharpe, "mdd": mdd}
+# -----------------------------------------------------
+def compute_metrics(nav: np.ndarray):
+    ret = nav[1:] / nav[:-1] - 1.0
+    if ret.std() > 0:
+        sharpe = ret.mean() / ret.std() * np.sqrt(252)
+    else:
+        sharpe = 0.0
+    running_max = np.maximum.accumulate(nav)
+    mdd = (nav / running_max - 1.0).min()
+    cumulative = nav[-1] / nav[0] - 1.0
+    return {"cumulative": cumulative, "sharpe": sharpe, "mdd": mdd}
 
 
-# ============================
-# Train/Eval one configuration
-# ============================
-def run_one(agent_name, df, tickers, train_start, train_end, test_end,
-            lr, batch_size, gamma, tau, reward_scale=100, tc=0.001,
-            max_w_change=0.10, timesteps=200000):
-
-    # Split data
+# -----------------------------------------------------
+# Train + evaluate one hyperparameter config
+# -----------------------------------------------------
+def run_one(
+    agent_name,
+    df,
+    tickers,
+    train_start,
+    train_end,
+    test_end,
+    lr,
+    batch_size,
+    gamma,
+    tau,
+    timesteps,
+    tc=0.001,
+    max_w_change=0.10,
+    reward_scale=100.0,
+):
     train_df, test_df = split_data(df, train_start, train_end, test_end)
 
     # Train env
@@ -79,12 +99,17 @@ def run_one(agent_name, df, tickers, train_start, train_end, test_end,
             tickers,
             transaction_cost=tc,
             max_w_change=max_w_change,
-            reward_scale=reward_scale
+            reward_scale=reward_scale,
         )
     ])
-    train_env = VecNormalize(train_env, norm_obs=True, norm_reward=True, clip_obs=10.)
+    train_env = VecNormalize(
+        train_env,
+        norm_obs=True,
+        norm_reward=True,
+        clip_obs=10.0,
+    )
 
-    # Agent selection
+    agent_name = agent_name.lower()
     if agent_name == "ppo":
         model = PPO(
             "MlpPolicy",
@@ -121,59 +146,55 @@ def run_one(agent_name, df, tickers, train_start, train_end, test_end,
     else:
         raise ValueError(f"Unknown agent: {agent_name}")
 
-    # Train
     model.learn(total_timesteps=timesteps)
 
-    # Save normalizer for test
-    train_env.save("normalizer.pkl")
+    # Save normalizer and apply to test env
+    normalizer_path = "./figs/rl_sweep/normalizer_tmp.pkl"
+    train_env.save(normalizer_path)
 
-    # Test env
     test_env = DummyVecEnv([
         lambda: PortfolioEnv(
             test_df,
             tickers,
             transaction_cost=tc,
             max_w_change=max_w_change,
-            reward_scale=reward_scale
+            reward_scale=reward_scale,
         )
     ])
-    test_env = VecNormalize.load("normalizer.pkl", test_env)
+    test_env = VecNormalize.load(normalizer_path, test_env)
     test_env.training = False
     test_env.norm_reward = False
 
-    # Evaluate
     train_nav, train_rewards = evaluate(model, train_env)
-    test_nav,  test_rewards  = evaluate(model, test_env)
+    test_nav, test_rewards = evaluate(model, test_env)
 
     train_metrics = compute_metrics(train_nav)
-    test_metrics  = compute_metrics(test_nav)
+    test_metrics = compute_metrics(test_nav)
 
     return train_metrics, test_metrics, train_nav, test_nav
 
 
-# ============================
-# Sweep Runner
-# ============================
+# -----------------------------------------------------
+# Hyperparameter sweep
+# -----------------------------------------------------
 def run_sweep(agent_name, df, train_start, train_end, test_end, timesteps):
-
-    tickers = df["ticker"].unique()
+    tickers = df["ticker"].unique().tolist()
     results = []
 
-    # Define sweep grid
+    # Simple micro-grid; can be extended
     lrs = [1e-4, 3e-4]
     batches = [128, 256]
     gammas = [0.95, 0.99]
     taus = [0.01, 0.005] if agent_name in ["sac", "td3"] else [None]
 
-    sweep = itertools.product(lrs, batches, gammas, taus)
+    combos = list(itertools.product(lrs, batches, gammas, taus))
 
     out_dir = f"./figs/rl_sweep/{agent_name}/"
     os.makedirs(out_dir, exist_ok=True)
 
-    for lr, batch, gamma, tau in sweep:
-        tau_str = tau if tau is not None else "NA"
-
-        print(f"\n=== Running {agent_name.upper()} | lr={lr} | batch={batch} | gamma={gamma} | tau={tau}")
+    for lr, batch_size, gamma, tau in combos:
+        tau_label = tau if tau is not None else "NA"
+        print(f"\n=== {agent_name.upper()} | lr={lr} | batch={batch_size} | gamma={gamma} | tau={tau_label}")
 
         train_m, test_m, train_nav, test_nav = run_one(
             agent_name,
@@ -183,44 +204,49 @@ def run_sweep(agent_name, df, train_start, train_end, test_end, timesteps):
             train_end,
             test_end,
             lr,
-            batch,
+            batch_size,
             gamma,
             tau,
             timesteps=timesteps,
         )
 
-        # Save plots
+        # Save NAV curve for this config
         plt.figure(figsize=(14, 6))
         plt.plot(train_nav, label="Train")
-        plt.plot(range(len(train_nav), len(train_nav)+len(test_nav)), test_nav, label="Test")
-        plt.title(f"{agent_name.upper()} NAV | lr={lr} | batch={batch} | gamma={gamma} | tau={tau_str}")
+        plt.plot(
+            range(len(train_nav), len(train_nav) + len(test_nav)),
+            test_nav,
+            label="Test",
+        )
+        plt.title(f"{agent_name.upper()} NAV | lr={lr} | batch={batch_size} | gamma={gamma} | tau={tau_label}")
         plt.legend()
-        plt.savefig(out_dir + f"nav_lr{lr}_b{batch}_g{gamma}_t{tau_str}.png")
+        plt.tight_layout()
+        plt.savefig(os.path.join(out_dir, f"nav_lr{lr}_b{batch_size}_g{gamma}_t{tau_label}.png"))
         plt.close()
 
         row = {
             "agent": agent_name,
             "lr": lr,
-            "batch": batch,
+            "batch_size": batch_size,
             "gamma": gamma,
-            "tau": tau_str,
+            "tau": tau_label,
             **{f"train_{k}": v for k, v in train_m.items()},
             **{f"test_{k}": v for k, v in test_m.items()},
         }
         results.append(row)
 
-    df_res = pd.DataFrame(results)
-    df_res.to_csv(out_dir + "sweep_results.csv", index=False)
-    print("Saved sweep results →", out_dir + "sweep_results.csv")
+    res_df = pd.DataFrame(results)
+    res_df.to_csv(os.path.join(out_dir, "sweep_results.csv"), index=False)
+    print("Saved sweep results to", os.path.join(out_dir, "sweep_results.csv"))
 
 
-# ============================
-# Main CLI
-# ============================
+# -----------------------------------------------------
+# CLI
+# -----------------------------------------------------
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--agent", type=str, choices=["ppo", "sac", "td3"], required=True)
-    parser.add_argument("--data", type=str, default="./data/cleaned_features_updated_23-25.csv")
+    parser.add_argument("--data", type=str, default="./data/features_with_prices.csv")
     parser.add_argument("--timesteps", type=int, default=200000)
     parser.add_argument("--train_start", type=str, default="2023-01-01")
     parser.add_argument("--train_end", type=str, default="2024-06-30")
@@ -236,5 +262,5 @@ if __name__ == "__main__":
         args.train_start,
         args.train_end,
         args.test_end,
-        args.timesteps
+        args.timesteps,
     )

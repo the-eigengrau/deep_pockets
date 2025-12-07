@@ -10,217 +10,289 @@ from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 from src.env_portfolio import PortfolioEnv
 
 
-# ============================================
-# Train/Test split
-# ============================================
+# -----------------------------------------------------
+# Train / Test split helper
+# -----------------------------------------------------
 def split_data(df, train_start, train_end, test_end):
+    df = df.copy()
     df["date"] = pd.to_datetime(df["date"])
     train_df = df[(df["date"] >= train_start) & (df["date"] <= train_end)].copy()
-    test_df  = df[(df["date"] > train_end) & (df["date"] <= test_end)].copy()
+    test_df = df[(df["date"] > train_end) & (df["date"] <= test_end)].copy()
     return train_df, test_df
 
 
-# ============================================
-# Helper: PPO linear LR/clip schedule
-# ============================================
+# -----------------------------------------------------
+# PPO schedule: LR / clip decay over time
+# -----------------------------------------------------
 def linear_schedule(initial_value):
     """
-    PPO benefits from decreasing LR and clip_range during training.
-    'progress' goes from 1 → 0.
+    SB3 passes 'progress' from 1 → 0 during training.
+    We scale the learning rate / clip_range with this progress.
     """
     def func(progress):
         return progress * initial_value
     return func
 
 
-# ============================================
-# Evaluate trained agent
-# ============================================
-def evaluate(model, env, initial_capital=100000):
+# -----------------------------------------------------
+# Evaluation in VecEnv / VecNormalize world
+# -----------------------------------------------------
+def evaluate(model, env, initial_value=100000):
     """
-    Evaluation for VecEnv:
-    - reset() returns obs ONLY (VecNormalize API)
-    - step() returns obs, reward, done, info
+    Evaluate a trained model on a VecEnv (with possible VecNormalize).
+    - VecEnv reset() returns obs only.
+    - VecEnv step() returns (obs, rewards, dones, infos)
+    - For single env, rewards is shape (1,), dones is (1,), infos is [dict]
     """
     obs = env.reset()
     done = False
+    nav = [initial_value]
     rewards = []
-    nav = [initial_capital]
 
     while not done:
         action, _ = model.predict(obs, deterministic=True)
-        obs, reward, done, info = env.step(action)
+        obs, reward, dones, infos = env.step(action)
 
-        # reward is array([value]) since we have 1 env
+        # reward is a vector of length n_envs; we have 1 env
         r = float(reward[0])
         rewards.append(r)
 
-        # NAV uses *unscaled* returns stored inside env
-        raw_ret = info.get("raw_reward", None)
-        if raw_ret is None:
-            # fallback: undo reward scaling (reward_scale=100)
-            raw_ret = r / 100.0
+        # infos is a list of dicts (one per env) in DummyVecEnv
+        info_dict = infos[0] if isinstance(infos, list) else infos
+
+        # raw_reward is the unscaled daily return (from env.step)
+        raw_ret = info_dict.get("raw_reward", r / 100.0)
 
         nav.append(nav[-1] * (1 + raw_ret))
+
+        done = bool(dones[0])
 
     return np.array(nav), np.array(rewards)
 
 
-# ============================================
-# Compute Sharpe / MDD / CumReturn
-# ============================================
-def compute_metrics(nav):
-    ret = nav[1:] / nav[:-1] - 1
-    sharpe = np.mean(ret) / np.std(ret) * np.sqrt(252) if np.std(ret) > 0 else 0
+# -----------------------------------------------------
+# Portfolio performance metrics
+# -----------------------------------------------------
+def compute_metrics(nav: np.ndarray):
+    """
+    Given NAV (array of portfolio values), compute:
+    - cumulative return
+    - annualized Sharpe ratio (252 trading days)
+    - max drawdown
+    """
+    ret = nav[1:] / nav[:-1] - 1.0
+    if ret.std() > 0:
+        sharpe = ret.mean() / ret.std() * np.sqrt(252)
+    else:
+        sharpe = 0.0
 
     running_max = np.maximum.accumulate(nav)
-    mdd = (nav / running_max - 1).min()
+    drawdown = nav / running_max - 1.0
+    mdd = drawdown.min()
 
-    cum = nav[-1] / nav[0] - 1
-    return {"cumulative": cum, "sharpe": sharpe, "mdd": mdd}
+    cumulative = nav[-1] / nav[0] - 1.0
+
+    return {"cumulative": cumulative, "sharpe": sharpe, "mdd": mdd}
 
 
-# ============================================
+# -----------------------------------------------------
 # Main experiment runner
-# ============================================
-def run_experiment(agent_name, df, train_start, train_end, test_end,
-                   timesteps=300_000, tc=0.001, max_w_change=0.10,
-                   reward_scale=100):
-
-    tickers = df["ticker"].unique()
+# -----------------------------------------------------
+def run_experiment(
+    agent_name: str,
+    df: pd.DataFrame,
+    train_start: str,
+    train_end: str,
+    test_end: str,
+    timesteps: int = 300_000,
+    tc: float = 0.001,
+    max_w_change: float = 0.10,
+    reward_scale: float = 100.0,
+):
+    tickers = df["ticker"].unique().tolist()
     train_df, test_df = split_data(df, train_start, train_end, test_end)
 
-    # ============================
-    # Build training environment
-    # ============================
+    # -------------------------------
+    # Build train env with VecNormalize
+    # -------------------------------
     train_env = DummyVecEnv([
         lambda: PortfolioEnv(
             train_df,
             tickers,
             transaction_cost=tc,
             max_w_change=max_w_change,
-            reward_scale=reward_scale
+            reward_scale=reward_scale,
         )
     ])
 
-    # VecNormalize = observation + reward normalization
-    train_env = VecNormalize(train_env,
-                             norm_obs=True,
-                             norm_reward=True,
-                             clip_obs=10.)
-    
-    # ============================
-    # PPO uses CPU; SAC/TD3 use GPU
-    # ============================
-    if agent_name.lower() == "ppo":
+    train_env = VecNormalize(
+        train_env,
+        norm_obs=True,
+        norm_reward=True,
+        clip_obs=10.0,
+    )
+
+    # -------------------------------
+    # Build model depending on agent
+    # -------------------------------
+    agent_name = agent_name.lower()
+    if agent_name == "ppo":
         device = "cpu"
-        algo_class = PPO
-        model = algo_class(
+        '''model = PPO(
             "MlpPolicy",
             train_env,
             verbose=1,
             device=device,
             learning_rate=linear_schedule(3e-4),
             clip_range=linear_schedule(0.2),
+            batch_size=256,
+            gamma=0.99,
+        )'''
+        model = PPO(
+            "MlpPolicy",
+            train_env,
+            learning_rate=3e-4,
+            batch_size=128,
+            gamma=0.95,
+            n_steps=2048,
+            gae_lambda=0.95,
+            clip_range=0.2,
+            verbose=1,
+            device=device,
         )
-    elif agent_name.lower() == "sac":
+    elif agent_name == "sac":
         device = "cuda"
-        algo_class = SAC
-        model = algo_class(
+        '''model = SAC(
             "MlpPolicy",
             train_env,
             verbose=1,
             device=device,
             learning_rate=3e-4,
             batch_size=256,
+            gamma=0.99,
             tau=0.005,
+        )'''
+        model = SAC(
+            "MlpPolicy",
+            train_env,
+            learning_rate=1e-4,
+            batch_size=128,
+            gamma=0.99,
+            tau=0.005,
+            train_freq=1,
+            gradient_steps=1,
+            verbose=1,
+            device=device,
         )
-    elif agent_name.lower() == "td3":
+    elif agent_name == "td3":
         device = "cuda"
-        algo_class = TD3
-        model = algo_class(
+        '''model = TD3(
             "MlpPolicy",
             train_env,
             verbose=1,
             device=device,
             learning_rate=3e-4,
-            policy_delay=2,
             batch_size=256,
+            gamma=0.99,
+            tau=0.005,
+            policy_delay=2,
+        )'''
+        model = TD3(
+            "MlpPolicy",
+            train_env,
+            learning_rate=1e-4,
+            batch_size=128,
+            gamma=0.99,
+            tau=0.01,
+            policy_delay=2,
+            verbose=1,
+            device=device,
         )
+
     else:
         raise ValueError(f"Unknown agent: {agent_name}")
 
-    # ============================
-    # Train agent
-    # ============================
+    # -------------------------------
+    # Train
+    # -------------------------------
     model.learn(total_timesteps=timesteps)
 
-    # Save normalizer so test_env matches training normalization
-    train_env.save("normalizer.pkl")
+    # Save normalizer stats so test env uses same scaling
+    normalizer_path = f"./figs/rl_results/{agent_name}/normalizer.pkl"
+    os.makedirs(os.path.dirname(normalizer_path), exist_ok=True)
+    train_env.save(normalizer_path)
 
-    # ============================
-    # Build test environment
-    # ============================
+    # -------------------------------
+    # Build test env with same VecNormalize stats
+    # -------------------------------
     test_env = DummyVecEnv([
         lambda: PortfolioEnv(
             test_df,
             tickers,
             transaction_cost=tc,
             max_w_change=max_w_change,
-            reward_scale=reward_scale
+            reward_scale=reward_scale,
         )
     ])
-    test_env = VecNormalize.load("normalizer.pkl", test_env)
+    test_env = VecNormalize.load(normalizer_path, test_env)
     test_env.training = False
-    test_env.norm_reward = False  # raw returns on test
+    test_env.norm_reward = False  # don't normalize rewards in evaluation
 
-    # ============================
+    # -------------------------------
     # Evaluate
-    # ============================
+    # -------------------------------
     train_nav, train_rewards = evaluate(model, train_env)
-    test_nav,  test_rewards  = evaluate(model, test_env)
+    test_nav, test_rewards = evaluate(model, test_env)
 
-    # ============================
+    # -------------------------------
     # Save results
-    # ============================
+    # -------------------------------
     out_dir = f"./figs/rl_results/{agent_name}/"
     os.makedirs(out_dir, exist_ok=True)
 
-    # NAV curve
+    # NAV curves
     plt.figure(figsize=(14, 6))
     plt.plot(train_nav, label="Train NAV")
-    plt.plot(range(len(train_nav), len(train_nav) + len(test_nav)), test_nav, label="Test NAV")
+    plt.plot(
+        range(len(train_nav), len(train_nav) + len(test_nav)),
+        test_nav,
+        label="Test NAV",
+    )
     plt.title(f"{agent_name.upper()} NAV Curve")
     plt.legend()
-    plt.savefig(out_dir + "nav_curve.png")
+    plt.tight_layout()
+    plt.savefig(os.path.join(out_dir, "nav_curve.png"))
     plt.close()
 
-    # Reward curve
+    # Reward curves
     plt.figure(figsize=(14, 6))
     plt.plot(train_rewards, label="Train Reward")
     plt.plot(test_rewards, label="Test Reward")
-    plt.title(f"{agent_name.upper()} Reward Curve")
+    plt.title(f"{agent_name.upper()} Reward Curve (scaled)")
     plt.legend()
-    plt.savefig(out_dir + "reward_curve.png")
+    plt.tight_layout()
+    plt.savefig(os.path.join(out_dir, "reward_curve.png"))
     plt.close()
 
-    metrics = pd.DataFrame({
-        "train": compute_metrics(train_nav),
-        "test": compute_metrics(test_nav)
-    })
-    metrics.to_csv(out_dir + "metrics.csv")
+    # Metrics
+    metrics = pd.DataFrame(
+        {
+            "train": compute_metrics(train_nav),
+            "test": compute_metrics(test_nav),
+        }
+    )
+    metrics.to_csv(os.path.join(out_dir, "metrics.csv"))
 
     return metrics
 
 
-# ============================================
+# -----------------------------------------------------
 # CLI
-# ============================================
+# -----------------------------------------------------
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-
-    parser.add_argument("--agent", type=str, default="ppo", choices=["ppo", "sac", "td3"])
-    parser.add_argument("--data", type=str, default="./data/cleaned_features_updated_23-25.csv")
+    parser.add_argument("--agent", type=str, choices=["ppo", "sac", "td3"], default="ppo")
+    parser.add_argument("--data", type=str, default="./data/features_with_prices.csv")
 
     parser.add_argument("--train_start", type=str, default="2023-01-01")
     parser.add_argument("--train_end", type=str, default="2024-06-30")
@@ -229,7 +301,7 @@ if __name__ == "__main__":
     parser.add_argument("--timesteps", type=int, default=300000)
     parser.add_argument("--tc", type=float, default=0.001)
     parser.add_argument("--max_w_change", type=float, default=0.10)
-    parser.add_argument("--reward_scale", type=float, default=100)
+    parser.add_argument("--reward_scale", type=float, default=100.0)
 
     args = parser.parse_args()
 
@@ -245,7 +317,7 @@ if __name__ == "__main__":
         timesteps=args.timesteps,
         tc=args.tc,
         max_w_change=args.max_w_change,
-        reward_scale=args.reward_scale
+        reward_scale=args.reward_scale,
     )
 
     print("\n=== FINAL RESULTS ===")
