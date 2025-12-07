@@ -3,7 +3,7 @@ project:
   title: Deep RL for AI Stock Portfolio Optimization
 data:
   tickers: [NVDA, MSFT, AMD, AVGO, SMCI, GOOGL, META, AAPL, ASML, TSM]
-  start_date: "2018-01-01"
+  start_date: "2023-01-01"
   end_date: "2025-11-01"
   price_provider: yfinance
   sentiment_model: "yiyanghkust/finbert-tone"
@@ -29,7 +29,7 @@ rl:
   policy_mlp: [128, 64]
   dropout: 0.1
 splits:
-  train: ["2018-01-01", "2022-12-31"]
-  valid: ["2023-01-01", "2023-12-31"]
-  test:  ["2024-01-01", "2025-11-01"]
+  train: ["2023-01-01", "2023-12-31"]
+  valid: ["2024-01-01", "2024-12-31"]
+  test:  ["2025-01-01", "2025-11-01"]
 

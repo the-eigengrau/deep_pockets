@@ -45,7 +45,8 @@ def evaluate(model, env, initial_value=100000):
         r = float(reward[0])
         rewards.append(r)
 
-        raw_ret = info.get("raw_reward", r / 100.0)
+        info_dict = info[0] if isinstance(info, list) else info
+        raw_ret = info_dict.get("raw_reward", r / 100.0)
         nav.append(nav[-1] * (1 + raw_ret))
 
     return np.array(nav), np.array(rewards)
@@ -227,7 +228,11 @@ if __name__ == "__main__":
     parser.add_argument("--test_end", type=str, default="2025-11-01")
     args = parser.parse_args()
 
-    df = pd.read_csv(args.data)
+    data_path = args.data
+    if data_path.endswith(".parquet"):
+        df = pd.read_parquet(data_path)
+    else:
+        df = pd.read_csv(data_path)
     df["date"] = pd.to_datetime(df["date"])
 
     run_sweep(

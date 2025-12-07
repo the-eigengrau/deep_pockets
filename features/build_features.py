@@ -37,8 +37,8 @@ def main() -> None:
     1) Load prices from data/prices/prices.parquet.
     2) Compute per-ticker daily price features: ret_1d, mom5, mom20, vol5.
     3) Apply rolling per-ticker z-scores with window from conf.yaml.
-    4) Load sentiment CSVs from data/text/, pick the one with more (date, ticker) rows.
-    5) Clean sentiment dates/tickers, enforce unique (date, ticker).
+    4) Load all available sentiment CSVs from data/text/ and concatenate them.
+    5) Clean sentiment dates/tickers, enforce unique (date, ticker) across years.
     6) Optionally apply rolling per-ticker z-scores to sentiment features.
     7) Left-join price and sentiment on (date, ticker), neutral-fill missing sentiment.
     8) Write fused table to features/features.parquet.
@@ -103,14 +103,20 @@ def main() -> None:
     df = df.dropna(subset=feat_cols)
 
     # Price-only panel to merge against
-    df_price = df[["date", "ticker"] + feat_cols].sort_values(
-        ["date", "ticker"]
-    ).reset_index(drop=True)
+    df_price = df[["date", "ticker"] + feat_cols]
+
+    # Respect configured data date window for prices as well
+    if start_date is not None:
+        df_price = df_price[df_price["date"] >= pd.to_datetime(start_date)]
+    if end_date is not None:
+        df_price = df_price[df_price["date"] <= pd.to_datetime(end_date)]
+
+    df_price = df_price.sort_values(["date", "ticker"]).reset_index(drop=True)
 
     # -------------------- Sentiment features --------------------
-    def _load_best_sentiment(root_dir: Path) -> Optional[pd.DataFrame]:
+    def _load_merged_sentiment(root_dir: Path) -> Optional[pd.DataFrame]:
         """
-        Load available sentiment CSVs and return the one with more (date, ticker) rows.
+        Load and merge all available sentiment CSVs into a single panel.
 
         Candidates:
         - data/text/sentiment_ai_daily_2023_2025_streamed.csv
@@ -130,9 +136,7 @@ def main() -> None:
                 "local_2024",
             ),
         ]
-
-        best_df: Optional[pd.DataFrame] = None
-        best_rows: int = 0
+        frames: List[pd.DataFrame] = []
 
         for path, _name in candidates:
             if not path.exists():
@@ -154,20 +158,18 @@ def main() -> None:
                 tmp = tmp[tmp["date"] >= pd.to_datetime(start_date)]
             if end_date is not None:
                 tmp = tmp[tmp["date"] <= pd.to_datetime(end_date)]
-
             # Only keep non-empty (date, ticker) rows
             tmp = tmp.dropna(subset=["ticker"])
-            n_rows = len(tmp)
-            if n_rows == 0:
-                continue
+            if not tmp.empty:
+                frames.append(tmp)
 
-            if n_rows > best_rows:
-                best_rows = n_rows
-                best_df = tmp
+        if not frames:
+            return None
 
-        return best_df
+        # Concatenate all years together; later logic will enforce uniqueness.
+        return pd.concat(frames, ignore_index=True)
 
-    df_sent = _load_best_sentiment(root)
+    df_sent = _load_merged_sentiment(root)
 
     # If no sentiment is available, fall back to price-only features
     if df_sent is None or df_sent.empty:

@@ -86,7 +86,7 @@ class PortfolioEnv(gym.Env):
         self._w = np.ones(self.n_assets) / self.n_assets  # equal-weight start
 
         obs = self._get_obs()
-        info = {}
+        info = {"raw_reward": 0.0}
         return obs, info
 
     # ============================
@@ -129,7 +129,7 @@ class PortfolioEnv(gym.Env):
         truncated = False
 
         obs = self._get_obs()
-        info = {}
+        info = {"raw_reward": raw_reward}
 
         return obs, reward, terminated, truncated, info
 

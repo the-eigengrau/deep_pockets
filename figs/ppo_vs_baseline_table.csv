@@ -1,0 +1,19 @@
+metric,strategy,value
+Cumulative Return,EW Daily,3.9948673454662655
+Sharpe,EW Daily,2.421995157203067
+Max Drawdown,EW Daily,-0.2897379421732868
+Cumulative Return,EW Monthly,3.9948673454662655
+Sharpe,EW Monthly,2.421995157203067
+Max Drawdown,EW Monthly,-0.2897379421732868
+Cumulative Return,Momentum,17.872790294223527
+Sharpe,Momentum,5.407045939026597
+Max Drawdown,Momentum,-0.2760339261178459
+Cumulative Return,Sentiment,0.3279723250643704
+Sharpe,Sentiment,0.7474232549545036
+Max Drawdown,Sentiment,-0.1222191920272521
+Cumulative Return,Random,0.225274381760927
+Sharpe,Random,0.3743465139547399
+Max Drawdown,Random,-0.3090199698546805
+Sharpe,PPO_best,2.1025411704409978
+Cumulative Return,PPO_best,0.3985458502740115
+Max Drawdown,PPO_best,-0.0910594154752784
