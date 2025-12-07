@@ -4,7 +4,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import os
 
-DATA_PATH = "./data/cleaned_features_23-25.csv"
+DATA_PATH = "./data/features_with_prices.csv"
 FIG_PATH = "./figs"
 os.makedirs(FIG_PATH, exist_ok=True)
 
